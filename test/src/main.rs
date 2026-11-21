@@ -872,7 +872,7 @@ fn disruptions(t: &mut Tally, c: &mut Ctx, wave: u32) -> bool {
                     if first_failure.is_none() {
                         first_failure = Some(match other {
                             Ok(r) => format!("status {}: {}", r.status, tail(&r.body_str())),
-                            Err(e) => e.to_string(),
+                            Err(Bad::Fail(m) | Bad::Skip(m) | Bad::Gap(_, m)) => m,
                         });
                     }
                 }
