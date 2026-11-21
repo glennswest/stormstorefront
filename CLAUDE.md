@@ -52,11 +52,13 @@ docs/              ARCHITECTURE.md, CONFIGURATION.md, STORMCOS-NOTES.md, researc
 ## Work plan
 
 ### #9 — cache outage unreadies the API (major, finding 6f5fbdd58e00)
-- [ ] readyz on the store only, cache as "degraded" + storefront_api_cache_reachable; cache-restart asserts zero failed reads; unit tests; docs; sc-build deploy/check.sh
+- [x] readyz on the store only, cache as "degraded" + storefront_api_cache_reachable; cache-restart asserts zero failed reads; unit tests; docs (e978796, a5b3fc6)
+- [x] sc-build deploy/check.sh green at a5b3fc6 (job 8692dd1122: 37 unit tests, clippy -D warnings, validate, test crate); image not built — no `stormstorefront` component in the registry yet (#1 item)
 
 ### #8 — apply -k deploys placeholder passwords (P1, finding 1bcf68f63658)
 - [ ] kustomization lists the generated 03-secrets.local.yaml, never the placeholders; validate enforces it (and no CHANGEME in the local file); deploy.sh/make apply refuse without real secrets; make-secrets never overwrites; tests (ced8e85, pushed)
 - [ ] BLOCKED (proposed --after stormcentral#1646, 2026-11-21): sc-build deploy/check.sh unverified — 2× exit 75 (no VM in the hour), 3rd hung in the failure-syslog dump. Rerun, then image + close #8.
+- [ ] 2026-11-21: sc-build deploy/check.sh green at a5b3fc6 (includes ced8e85; job 8692dd1122, validate's kustomization/secret tests pass); image waits on the registry entry (#1); close #8 next.
 
 ### #7 — store order-id reuse (P1, finding 0f9a8d59a92b)
 - [ ] reserve id before publishing, no-clobber order files, recover sequence on open; tests; sc-build deploy/check.sh
