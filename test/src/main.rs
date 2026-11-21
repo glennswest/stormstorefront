@@ -861,11 +861,21 @@ fn disruptions(t: &mut Tally, c: &mut Ctx, wave: u32) -> bool {
         let cache = c.pods("cache").first().and_then(|p| p["metadata"]["name"].as_str().map(str::to_string)).unwrap_or_default();
         c.delete_pod(&cache)?;
         let t0 = Instant::now();
-        let (mut ok, mut failed) = (0, 0);
+        // The API stays ready without the cache (finding 6f5fbdd58e00), so
+        // not one catalog read may fail while it is away.
+        let (mut ok, mut failed, mut first_failure) = (0, 0, None);
         loop {
             match c.edge("GET", "/api/products", b"") {
                 Ok(r) if r.status == 200 => ok += 1,
-                _ => failed += 1,
+                other => {
+                    failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some(match other {
+                            Ok(r) => format!("status {}: {}", r.status, tail(&r.body_str())),
+                            Err(e) => e.to_string(),
+                        });
+                    }
+                }
             }
             let cache_back = c.pods("cache").iter().any(|p| pod_ready(p) && p["metadata"]["name"] != cache.as_str());
             if cache_back && c.edge("GET", "/api/products", b"")?.body_str().contains("\"source\": \"cache\"") {
@@ -880,8 +890,15 @@ fn disruptions(t: &mut Tally, c: &mut Ctx, wave: u32) -> bool {
         if restarts(c) != before || after != api_pods {
             return fail(format!("the API did not survive: restarts {before} -> {}, pods {api_pods:?} -> {after:?}", restarts(c)));
         }
+        if failed > 0 {
+            return fail(format!(
+                "{failed} of {} catalog reads failed while the cache was away (first: {}); the store fallback must answer them all",
+                ok + failed,
+                first_failure.unwrap_or_default()
+            ));
+        }
         Ok(format!(
-            "cache {cache} replaced in {}s; the API pods kept running (no restart); {ok} requests answered, {failed} refused while the cache was away",
+            "cache {cache} replaced in {}s; the API pods kept running (no restart) and stayed in service; all {ok} catalog reads answered while the cache was away",
             t0.elapsed().as_secs()
         ))
     });

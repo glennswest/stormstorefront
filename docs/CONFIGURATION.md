@@ -74,7 +74,7 @@ above 1024.
 ## HTTP APIs
 
 - **api** (`:8081`): `GET|HEAD /api/healthz`, `/api/readyz` (503 if the
-  store or cache is unreachable), `/api/products` (cache, then store),
+  store is unreachable; 200 `"degraded"` if only the cache is), `/api/products` (cache, then store),
   `/api/metrics` (Prometheus text); `POST /api/orders`;
   `GET /api/orders/<id>`. `/healthz` and `/readyz` also answer unprefixed.
 - **store** (`:5432`, `Authorization: Bearer $STORE_PASSWORD` on `/v1/`):

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! GET  /api/healthz  /healthz     liveness: {"status": "ok", "uptime_s": n}
-//! GET  /api/readyz   /readyz      503 while the store or the cache is unreachable
+//! GET  /api/readyz   /readyz      503 while the store is unreachable; 200 "degraded"
+//!                                 while only the cache is (the catalog falls back)
 //! GET  /api/products              the catalog, from the cache, else the store
 //! POST /api/orders                {"sku": "...", "qty": n} -> 201 and the order
 //! GET  /api/orders/<id>
@@ -17,7 +18,10 @@
 //!
 //! The cache must never fail a request: every cache call is wrapped, a failure
 //! counts in `storefront_api_upstream_errors_total` and falls through to the
-//! store, as in the original.
+//! store, as in the original. So readiness follows the store alone: a cache
+//! outage must not take the API out of the Services and the edge's pool while
+//! every request can still be answered from the store. The cache shows as
+//! `"redis": false` in `/api/readyz` and `storefront_api_cache_reachable 0`.
 
 use crate::http::{self, Request, Response};
 use crate::resp;
@@ -50,26 +54,42 @@ pub struct Api {
     cache_misses: AtomicU64,
     upstream_errors: AtomicU64,
     orders: AtomicU64,
+    /// The last readiness check's view of the cache (1 reachable, 0 not).
+    cache_reachable: AtomicU64,
 }
 
 impl Api {
     pub fn from_env() -> Self {
-        let store_host = util::service_host(&util::env_or("PGHOST", "postgres"));
-        let store_port = util::env_num("PGPORT", 5432u16);
-        let cache_host = util::service_host(&util::env_or("REDIS_HOST", "cache"));
-        let cache_port = util::env_num("REDIS_PORT", 6379u16);
+        Self::new(
+            (util::service_host(&util::env_or("PGHOST", "postgres")), util::env_num("PGPORT", 5432u16)),
+            util::env_opt("STORE_PASSWORD"),
+            (util::service_host(&util::env_or("REDIS_HOST", "cache")), util::env_num("REDIS_PORT", 6379u16)),
+            util::env_opt("REDIS_PASSWORD"),
+            util::env_num("CACHE_TTL_SECONDS", 30u64),
+            util::env_or("ACCESS_LOG", "/var/log/api/access.log"),
+        )
+    }
+
+    fn new(
+        (store_host, store_port): (String, u16),
+        store_token: Option<String>,
+        (cache_host, cache_port): (String, u16),
+        cache_password: Option<String>,
+        cache_ttl: u64,
+        access_log: String,
+    ) -> Self {
         Api {
             pod: util::pod_name(),
             node: util::node_name(),
             store_url: format!("http://{store_host}:{store_port}"),
-            store_token: util::env_opt("STORE_PASSWORD"),
-            cache: resp::Client::new(&cache_host, cache_port, util::env_opt("REDIS_PASSWORD"), Duration::from_millis(1500)),
+            store_token,
+            cache: resp::Client::new(&cache_host, cache_port, cache_password, Duration::from_millis(1500)),
             store_host,
             store_port,
             cache_host,
             cache_port,
-            cache_ttl: util::env_num("CACHE_TTL_SECONDS", 30u64),
-            access_log: util::env_or("ACCESS_LOG", "/var/log/api/access.log"),
+            cache_ttl,
+            access_log,
             started: Instant::now(),
             requests: AtomicU64::new(0),
             by_status: Mutex::new(BTreeMap::new()),
@@ -77,6 +97,7 @@ impl Api {
             cache_misses: AtomicU64::new(0),
             upstream_errors: AtomicU64::new(0),
             orders: AtomicU64::new(0),
+            cache_reachable: AtomicU64::new(0),
         }
     }
 
@@ -178,13 +199,16 @@ impl Api {
                 let t = Duration::from_millis(1500);
                 let pg = http::tcp_reachable(&self.store_host, self.store_port, t);
                 let redis = http::tcp_reachable(&self.cache_host, self.cache_port, t);
-                let ok = pg && redis;
+                self.cache_reachable.store(u64::from(redis), Ordering::Relaxed);
+                // Only the store is required: without the cache the catalog
+                // comes from the store, so the pod stays in service, degraded.
+                let (status, word) = match (pg, redis) {
+                    (true, true) => (200, "ready"),
+                    (true, false) => (200, "degraded"),
+                    (false, _) => (503, "unavailable"),
+                };
                 // The original's dependency names, so its smoke test reads the same.
-                self.reply(
-                    if ok { 200 } else { 503 },
-                    json!({"status": if ok { "ready" } else { "degraded" }, "dependencies": {"postgres": pg, "redis": redis}}),
-                    None,
-                )
+                self.reply(status, json!({"status": word, "dependencies": {"postgres": pg, "redis": redis}}), None)
             }
             ("GET" | "HEAD", "/api/products") => match self.catalog() {
                 Some((payload, source)) => self.reply(200, payload, Some(source)),
@@ -248,6 +272,12 @@ impl Api {
         metric("storefront_api_cache_misses_total", "counter", "Catalog reads that missed the cache.", self.cache_misses.load(Ordering::Relaxed));
         metric("storefront_api_upstream_errors_total", "counter", "Failed upstream calls.", self.upstream_errors.load(Ordering::Relaxed));
         metric("storefront_api_orders_total", "counter", "Orders created through this pod.", self.orders.load(Ordering::Relaxed));
+        metric(
+            "storefront_api_cache_reachable",
+            "gauge",
+            "1 if the cache answered the last readiness check, else 0 (the API stays ready without it).",
+            self.cache_reachable.load(Ordering::Relaxed),
+        );
         metric("storefront_api_uptime_seconds", "gauge", "Seconds since process start.", self.started.elapsed().as_secs());
         out.push_str("# HELP storefront_api_responses_total Responses by HTTP status.\n# TYPE storefront_api_responses_total counter\n");
         for (status, n) in self.by_status.lock().unwrap_or_else(|p| p.into_inner()).iter() {
@@ -268,4 +298,78 @@ pub fn run() -> std::io::Result<()> {
         api.pod, api.node, api.cache_host, api.cache_port, api.store_host, api.store_port
     );
     http::serve(&listen, move |req| api.handle(req))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A store that answers `/v1/products` with one product.
+    fn fake_store() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            http::serve_on(listener, |req| match req.path() {
+                "/v1/products" => Response::json(200, &json!({"products": [{"sku": "sku-1", "price": 1}]})),
+                _ => Response::text(404, "no\n"),
+            })
+        });
+        port
+    }
+
+    /// A port nothing listens on.
+    fn closed_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn api(store_port: u16, cache_port: u16) -> Api {
+        let log = std::env::temp_dir().join(format!("api-test-{}-{store_port}.log", std::process::id()));
+        Api::new(("127.0.0.1".into(), store_port), None, ("127.0.0.1".into(), cache_port), None, 30, log.display().to_string())
+    }
+
+    fn body(r: &Response) -> Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    // Finding 6f5fbdd58e00: a cache outage took every API pod out of service.
+    #[test]
+    fn cache_down_keeps_the_api_ready_and_serving() {
+        let api = api(fake_store(), closed_port());
+        let r = api.handle(Request::new("GET", "/api/readyz"));
+        assert_eq!(r.status, 200, "readiness must not depend on the cache");
+        let v = body(&r);
+        assert_eq!(v["status"], "degraded");
+        assert_eq!(v["dependencies"]["postgres"], true);
+        assert_eq!(v["dependencies"]["redis"], false);
+        assert!(api.metrics().contains("storefront_api_cache_reachable{pod="));
+        assert!(api.metrics().lines().any(|l| l.starts_with("storefront_api_cache_reachable{") && l.ends_with(" 0")));
+
+        let p = api.handle(Request::new("GET", "/api/products"));
+        assert_eq!(p.status, 200);
+        let v = body(&p);
+        assert_eq!(v["source"], "origin");
+        assert_eq!(v["count"], 1);
+    }
+
+    #[test]
+    fn store_down_is_not_ready() {
+        let api = api(closed_port(), closed_port());
+        let r = api.handle(Request::new("GET", "/readyz"));
+        assert_eq!(r.status, 503);
+        assert_eq!(body(&r)["status"], "unavailable");
+        assert_eq!(api.handle(Request::new("GET", "/api/products")).status, 503);
+    }
+
+    #[test]
+    fn both_up_is_ready() {
+        // Anything listening counts as reachable for readiness.
+        let cache = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = api(fake_store(), cache.local_addr().unwrap().port());
+        let r = api.handle(Request::new("GET", "/api/readyz"));
+        assert_eq!(r.status, 200);
+        assert_eq!(body(&r)["status"], "ready");
+        assert!(api.metrics().lines().any(|l| l.starts_with("storefront_api_cache_reachable{") && l.ends_with(" 1")));
+    }
 }

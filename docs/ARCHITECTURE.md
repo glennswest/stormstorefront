@@ -99,9 +99,11 @@ cache call is wrapped, a failure counts in
 4. Both backends resolve a **headless** Service: one server per ready pod (up
    to 12, above the HPA ceiling of 9, so scaling needs no reload), each
    health-checked by the edge (`/healthz`, `/api/readyz`).
-5. The API's `/api/readyz` is 503 whenever the store or the cache is
-   unreachable: that one signal removes the pod from the Services *and* from
-   the edge.
+5. The API's `/api/readyz` is 503 whenever the store is unreachable: that
+   one signal removes the pod from the Services *and* from the edge. A cache
+   outage leaves the pod ready (`"status": "degraded"`, `"redis": false`,
+   `storefront_api_cache_reachable 0`), because the catalog falls back to the
+   store and orders never touch the cache.
 
 ## Rollouts and disruption
 

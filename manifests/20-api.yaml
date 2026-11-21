@@ -147,9 +147,10 @@ spec:
             periodSeconds: 2
             failureThreshold: 30
           readinessProbe:
-            # /api/readyz reports 503 while the store or the cache is
-            # unreachable, which pulls the pod out of both Services and out of
-            # the edge's pool.
+            # /api/readyz reports 503 while the store is unreachable, which
+            # pulls the pod out of both Services and out of the edge's pool.
+            # A cache outage does not: the catalog falls back to the store, so
+            # the pod stays ready and reports "degraded".
             httpGet: { path: /api/readyz, port: http }
             periodSeconds: 10
             timeoutSeconds: 3

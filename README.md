@@ -132,8 +132,8 @@ runs on every test machine:
     neighbour up);
   - `logs -c` of the sidecars, a backup written;
   - an order **surviving a `postgres` pod restart** (the PVC keeps it); the
-    API **surviving a `cache` restart** (no API restart, the cache used
-    again); a **killed `web` pod replaced** with no failed request through
+    API **surviving a `cache` restart** (no API restart, the pods stay
+    ready, not one failed catalog read, the cache used again); a **killed `web` pod replaced** with no failed request through
     the edge, the address or the route; **`web` scaled 3→6→3** with the edge
     and the route's pool following each step; a **ConfigMap edit
     reloading the edge**;
